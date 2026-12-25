@@ -1,5 +1,6 @@
 const $ = (s, el = document) => el.querySelector(s);
 const main = $('#main'), dialog = $('#dialog'), toastBox = $('#toast');
+const r2 = (n) => Math.round((n + Number.EPSILON) * 100) / 100;
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 const money = (n) => (n == null ? '–' : new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', minimumFractionDigits: Number.isInteger(n) ? 0 : 2 }).format(n));
 const num = (n) => (n == null ? '–' : new Intl.NumberFormat('en-IN', { maximumFractionDigits: 2 }).format(n));
@@ -64,6 +65,15 @@ const table = (cols, rows, cls = '') => `<div class="table"><table class="${cls}
 const empty = (title, msg, action = '') => `<div class="card empty"><h2>${esc(title)}</h2><p>${esc(msg)}</p>${action}</div>`;
 const addPhotosBtn = '<a class="btn gold" href="#/photos">Add photos</a>';
 
+// Every stored price is without GST. withGst() is the only place it is added for display.
+const withGst = (price, rate) => r2(price + r2((price * rate) / 100));
+const profitText = (n) => (n == null ? '<span class="muted">No cost price</span>' : n < 0 ? `<b class="loss">Loss ${money(-n)}</b>` : `<b class="gain">${money(n)}</b>`);
+const kpi = (label, value) => `<div><span>${label}</span><b>${value}</b></div>`;
+const NO_GST = '<small>without GST</small>';
+const todo = (p) => p.price == null || p.cost_price == null || p.quantity == null;
+const noCost = (r) => (r.no_cost ? `<p class="section">${plural(r.no_cost, 'sale')} left out of profit because the item has no cost price. <a href="#/stock" data-act="show" data-status="todo">Add cost prices</a></p>` : '');
+const GST_RATES = [0, 5, 18, 40];
+
 // ---- pages ----
 const NAV = [['', 'Dashboard'], ['stock', 'Stock & sale'], ['photos', 'Add photos'], ['receive', 'Stock entry'], ['categories', 'Categories & types'], ['sales', 'Sales history'], ['suppliers', 'Suppliers'], ['quotations', 'Quotations'], ['reports', 'Reports'], ['settings', 'Shop details']];
 const day = (s, add = 0) => { const [y, m, d] = s.split('-').map(Number); return new Date(y, m - 1, d + add).toISOString(); };
@@ -75,14 +85,12 @@ const pages = {
     const today = dayInput(new Date());
     const [r, sales] = await Promise.all([api('GET', `/api/reports?from=${day(today)}&to=${day(today, 1)}`), api('GET', '/api/sales')]);
     const alerts = S.products.filter((p) => ['out', 'low'].includes(status(p))).sort((a, b) => a.quantity - b.quantity);
-    const value = S.products.reduce((s, p) => s + (p.price ?? 0) * (p.quantity ?? 0), 0);
-    const waiting = S.products.filter((p) => p.price == null || p.quantity == null).length;
+    const waiting = S.products.filter(todo).length;
     return head('Dashboard', new Date().toLocaleDateString('en-IN', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }), `${addPhotosBtn}<a class="btn primary" href="#/stock">Search stock</a>`)
-      + `<div class="kpis"><div><span>Items listed</span><b>${num(S.products.length)}</b></div><div><span>Stock value</span><b>${money(value)}</b></div>
-        <div><span>Sold today</span><b>${money(r.total)}</b></div><div><span>Low or out of stock</span><b>${num(alerts.length)}</b></div></div>
-      ${waiting ? `<p class="section">${plural(waiting, 'item')} still need a price or quantity. <a href="#/stock" data-act="show" data-status="todo">Fill them in</a></p>` : ''}
+      + `<div class="kpis">${kpi(`Sales today ${NO_GST}`, money(r.total))}${kpi('Profit today', money(r.profit ?? (r.count ? null : 0)))}${kpi('GST collected today', money(r.gst))}${kpi('Low or out of stock', num(alerts.length))}</div>${noCost(r)}
+      ${waiting ? `<p class="section">${plural(waiting, 'item')} still need a cost price, sale price or quantity. <a href="#/stock" data-act="show" data-status="todo">Fill them in</a></p>` : ''}
       <div class="two section"><section><h2>Stock alerts</h2><br>${alerts.length ? table(['Item', '>Left', 'Status'], alerts.slice(0, 8).map((p) => `<tr><td>${itemCell(p)}</td><td class="num">${num(p.quantity)}</td><td>${badge(p)}</td></tr>`)) : '<div class="card muted">Nothing is low or out of stock.</div>'}</section>
-      <section><h2>Recent sales</h2><br>${sales.filter((s) => !s.cancelled).length ? table(['Item', '>Qty', '>Total'], sales.filter((s) => !s.cancelled).slice(0, 8).map((s) => `<tr><td>${esc(s.product_name)}<br><small class="muted">${when(s.created_at)}</small></td><td class="num">${num(s.quantity)}</td><td class="num">${money(s.total)}</td></tr>`)) : '<div class="card muted">Sales will show here once you sell an item.</div>'}</section></div>
+      <section><h2>Recent sales</h2><br>${sales.filter((s) => !s.cancelled).length ? table(['Item', '>Qty', '>Total with GST', '>Profit'], sales.filter((s) => !s.cancelled).slice(0, 8).map((s) => `<tr><td>${esc(s.product_name)}<br><small class="muted">${when(s.created_at)}</small></td><td class="num">${num(s.quantity)}</td><td class="num">${money(s.paid)}</td><td class="num">${profitText(s.profit)}</td></tr>`)) : '<div class="card muted">Sales will show here once you sell an item.</div>'}</section></div>
       <section class="section"><div class="row"><h2>Browse by category</h2><a href="#/categories">Edit categories</a></div>${catTiles(false)}</section>`;
   },
 
@@ -109,7 +117,8 @@ const pages = {
     return head('Stock entry', 'Record goods that arrive. The quantity is added to what you have.')
       + `<form class="card" data-form="receive"><div class="grid"><label class="wide">Item<input name="product" list="plist" required autocomplete="off" placeholder="Start typing a name or code"></label>
         <label>Quantity received<input name="quantity" type="number" min="0.01" step="0.01" required></label><label>Supplier <small>(optional)</small><select name="supplier_id">${options(S.suppliers, '', 'Not specified')}</select></label>
-        <label class="wide">Note <small>(optional, such as a bill number)</small><input name="note"></label></div><div class="err"></div><div class="foot"><button class="primary">Add to stock</button></div>${productList()}</form>
+        <label>New cost price per unit, ₹ <small>(without GST, only if it changed)</small><input name="cost_price" type="number" min="0" step="0.01"></label>
+        <label>Note <small>(optional, such as a bill number)</small><input name="note"></label></div><div class="err"></div><div class="foot"><button class="primary">Add to stock</button></div>${productList()}</form>
       <section class="section"><h2>Recent stock changes</h2><br>${moves.length ? table(['When', 'Item', 'Reason', '>Change', '>Left', 'Supplier / note'], moves.map((m) => `<tr><td>${when(m.created_at)}</td><td>${esc(m.product_name)}</td><td>${esc(m.reason)}</td><td class="num">${m.change > 0 ? '+' : ''}${num(m.change)}</td><td class="num">${num(m.balance)}</td><td>${esc([m.supplier_name, m.note].filter(Boolean).join(' · '))}</td></tr>`)) : '<p class="muted">No stock changes yet.</p>'}</section>`;
   },
 
@@ -124,8 +133,8 @@ const pages = {
 
   async sales() {
     const rows = await api('GET', `/api/sales?${period()}`), live = rows.filter((s) => !s.cancelled);
-    return head('Sales history', `${plural(live.length, 'sale')}, ${money(live.reduce((s, x) => s + x.total, 0))} in this period`, `${dateBar()}<a class="btn" href="/api/export/sales.csv?${period()}">Download for Excel</a>`)
-      + (rows.length ? table(['When', 'Item', '>Quantity', '>Price', '>Total', 'Customer', ''], rows.map((s) => `<tr class="${s.cancelled ? 'cancelled' : ''}"><td>${when(s.created_at)}</td><td class="strike">${esc(s.product_name)}<br><small class="muted">${esc(s.category_name)}</small></td><td class="num">${num(s.quantity)} ${esc(s.unit)}</td><td class="num">${money(s.price)}</td><td class="num strike">${money(s.total)}</td><td>${esc(s.customer)}</td><td>${s.cancelled ? 'Cancelled' : `<button type="button" class="link danger" data-act="undo" data-id="${s.id}">Cancel sale</button>`}</td></tr>`))
+    return head('Sales history', `${plural(live.length, 'sale')}, ${money(live.reduce((s, x) => s + x.total, 0))} without GST in this period`, `${dateBar()}<a class="btn" href="/api/export/sales.csv?${period()}">Download for Excel</a>`)
+      + (rows.length ? table(['When', 'Item', '>Quantity', `>Sale price<br>${NO_GST}`, `>Amount<br>${NO_GST}`, '>GST', '>Total<br><small>with GST</small>', '>Profit', ''], rows.map((s) => `<tr class="${s.cancelled ? 'cancelled' : ''}"><td>${when(s.created_at)}</td><td class="strike">${esc(s.product_name)}<br><small class="muted">${esc([s.category_name, s.customer].filter(Boolean).join(' · '))}</small></td><td class="num">${num(s.quantity)} ${esc(s.unit)}</td><td class="num">${money(s.price)}</td><td class="num strike">${money(s.total)}</td><td class="num strike">${money(s.gst)}<br><small class="muted">${num(s.gst_rate)}%</small></td><td class="num strike">${money(s.paid)}</td><td class="num strike">${profitText(s.profit)}</td><td>${s.cancelled ? 'Cancelled' : `<button type="button" class="link danger" data-act="undo" data-id="${s.id}">Cancel sale</button>`}</td></tr>`))
         : empty('No sales in this period', 'Sell an item from the stock list and it will show here.', '<a class="btn primary" href="#/stock">Go to stock</a>'));
   },
 
@@ -142,29 +151,30 @@ const pages = {
       if (!x) return empty('Quotation not found', 'It may have been deleted.', '<a class="btn" href="#/quotations">All quotations</a>');
       const sold = x.status === 'sold';
       return `<p class="noprint"><a href="#/quotations">All quotations</a></p>` + head(`Quotation ${x.id}`, sold ? 'Sold' : 'Open', `${sold ? '' : `<button type="button" class="danger" data-act="delquote" data-id="${x.id}">Delete</button><button type="button" data-act="quote" data-id="${x.id}">Edit</button>`}<button type="button" data-act="print">Print</button>${sold ? '' : `<button type="button" class="primary" data-act="sellquote" data-id="${x.id}">Mark as sold</button>`}`)
-        + `<div class="card"><div class="two"><div><h2>${esc(S.settings.shop_name)}</h2><p>${esc(S.settings.shop_address)}</p><p>${esc(S.settings.shop_phone)}</p></div><div><small class="muted">For</small><h3>${esc(x.customer)}</h3><p>${esc(x.phone)}</p><p class="muted">${new Date(x.created_at).toLocaleDateString('en-IN', { dateStyle: 'long' })}</p></div></div><br>
-        ${table(['Item', '>Quantity', '>Price', '>Total'], [...x.items.map((i) => `<tr><td><div class="item">${thumb(prod(i.product_id))}${esc(i.product_name)}</div></td><td class="num">${num(i.quantity)} ${esc(i.unit)}</td><td class="num">${money(i.price)}</td><td class="num">${money(i.total)}</td></tr>`), `<tr><td colspan="3"><b>Total</b></td><td class="num"><b>${money(x.total)}</b></td></tr>`])}${x.notes ? `<br><p>${esc(x.notes)}</p>` : ''}</div>`;
+        + `<div class="card"><div class="two"><div><h2>${esc(S.settings.shop_name)}</h2><p>${esc(S.settings.shop_address)}</p><p>${esc(S.settings.shop_phone)}</p>${S.settings.shop_gstin ? `<p>GSTIN: ${esc(S.settings.shop_gstin)}</p>` : ''}</div><div><small class="muted">For</small><h3>${esc(x.customer)}</h3><p>${esc(x.phone)}</p><p class="muted">${new Date(x.created_at).toLocaleDateString('en-IN', { dateStyle: 'long' })}</p></div></div><br>
+        ${table(['Item', '>Quantity', `>Price<br>${NO_GST}`, `>Amount<br>${NO_GST}`, '>GST', '>Total<br><small>with GST</small>'], [...x.items.map((i) => `<tr><td><div class="item">${thumb(prod(i.product_id))}${esc(i.product_name)}</div></td><td class="num">${num(i.quantity)} ${esc(i.unit)}</td><td class="num">${money(i.price)}</td><td class="num">${money(i.total)}</td><td class="num">${money(i.gst)}<br><small class="muted">${num(i.gst_rate)}%</small></td><td class="num">${money(r2(i.total + i.gst))}</td></tr>`), `<tr><td colspan="3"><b>Total</b></td><td class="num">${money(x.total)}</td><td class="num">${money(x.gst)}</td><td class="num"><b>${money(x.paid)}</b></td></tr>`])}${x.notes ? `<br><p>${esc(x.notes)}</p>` : ''}</div>`;
     }
     return head('Quotations', 'A quotation does not change stock until you mark it as sold.', '<button type="button" class="primary" data-act="quote">New quotation</button>')
-      + (list.length ? table(['No.', 'Customer', 'Date', '>Items', '>Total', 'Status', ''], list.map((x) => `<tr><td>${x.id}</td><td><b>${esc(x.customer)}</b><br><small class="muted">${esc(x.phone)}</small></td><td>${when(x.created_at)}</td><td class="num">${x.items.length}</td><td class="num">${money(x.total)}</td><td><span class="badge ${x.status === 'sold' ? 'ok' : 'unset'}">${x.status === 'sold' ? '✓ Sold' : 'Open'}</span></td><td><a href="#/quotations/${x.id}">Open</a></td></tr>`))
+      + (list.length ? table(['No.', 'Customer', 'Date', '>Items', '>Total with GST', 'Status', ''], list.map((x) => `<tr><td>${x.id}</td><td><b>${esc(x.customer)}</b><br><small class="muted">${esc(x.phone)}</small></td><td>${when(x.created_at)}</td><td class="num">${x.items.length}</td><td class="num">${money(x.paid)}</td><td><span class="badge ${x.status === 'sold' ? 'ok' : 'unset'}">${x.status === 'sold' ? '✓ Sold' : 'Open'}</span></td><td><a href="#/quotations/${x.id}">Open</a></td></tr>`))
         : empty('No quotations yet', 'Make one to give a customer prices in writing.'));
   },
 
   async reports() {
     const r = await api('GET', `/api/reports?${period()}`);
-    const bars = (rows) => { const top = Math.max(...rows.map((x) => x.total), 1); return table(['Name', '>Quantity', '>Sales', ''], rows.map((x) => `<tr><td>${esc(x.name)}</td><td class="num">${num(x.quantity)}</td><td class="num">${money(x.total)}</td><td style="width:34%"><div class="bar" style="width:${(x.total / top) * 100}%"></div></td></tr>`)); };
-    const value = (c) => S.products.filter((p) => p.category_id === c.id).reduce((s, p) => s + (p.price ?? 0) * (p.quantity ?? 0), 0);
+    const list = (rows) => table(['Name', '>Quantity', `>Sales<br>${NO_GST}`, '>Profit'], rows.map((x) => `<tr><td>${esc(x.name)}</td><td class="num">${num(x.quantity)}</td><td class="num">${money(x.total)}</td><td class="num">${profitText(x.profit)}</td></tr>`));
+    const value = (k, c) => S.products.filter((p) => !c || p.category_id === c.id).reduce((s, p) => s + (p[k] ?? 0) * (p.quantity ?? 0), 0);
     const count = (st) => S.products.filter((p) => status(p) === st).length;
-    return head('Reports', '', `${dateBar()}<a class="btn" href="/api/export/stock.csv">Download stock for Excel</a>`)
-      + `<div class="kpis"><div><span>Sales in this period</span><b>${money(r.total)}</b></div><div><span>Number of sales</span><b>${num(r.count)}</b></div><div><span>Low stock now</span><b>${count('low')}</b></div><div><span>Out of stock now</span><b>${count('out')}</b></div></div>
-      ${r.count ? `<div class="two section"><section><h2>Sales by category</h2><br>${bars(r.categories)}</section><section><h2>Best-selling items</h2><br>${bars(r.products)}</section></div>` : `<div class="section">${empty('No sales in this period', 'Choose other dates to see sales.')}</div>`}
-      <section class="section"><h2>Stock held now</h2><br>${table(['Category', '>Items', '>Value'], S.categories.map((c) => `<tr><td>${esc(c.name)}</td><td class="num">${S.products.filter((p) => p.category_id === c.id).length}</td><td class="num">${money(value(c))}</td></tr>`))}</section>`;
+    return head('Reports', 'Profit = sale price minus cost price, both without GST.', `${dateBar()}<a class="btn" href="/api/export/stock.csv">Download stock for Excel</a>`)
+      + `<div class="kpis">${kpi(`Sales ${NO_GST}`, money(r.total))}${kpi('GST collected', money(r.gst))}${kpi('Total with GST', money(r.paid))}${kpi('Profit', money(r.profit ?? (r.count ? null : 0)))}</div>${noCost(r)}
+      ${r.count ? `<div class="two section"><section><h2>Sales by category</h2><br>${list(r.categories)}</section><section><h2>Best-selling items</h2><br>${list(r.products)}</section></div>
+        <section class="section"><h2>GST collected by rate</h2><br>${table(['GST rate', '>Number of sales', `>Sales<br>${NO_GST}`, '>GST collected', '>Total with GST'], r.rates.map((x) => `<tr><td>${num(x.rate)}%</td><td class="num">${num(x.count)}</td><td class="num">${money(x.total)}</td><td class="num">${money(x.gst)}</td><td class="num">${money(x.paid)}</td></tr>`))}</section>` : `<div class="section">${empty('No sales in this period', 'Choose other dates to see sales.')}</div>`}
+      <section class="section"><div class="row"><h2>Stock held now</h2><span class="muted">${count('low')} low, ${count('out')} out of stock</span></div>${table(['Category', '>Items', `>Value at cost price<br>${NO_GST}`, `>Value at sale price<br>${NO_GST}`], S.categories.map((c) => `<tr><td>${esc(c.name)}</td><td class="num">${S.products.filter((p) => p.category_id === c.id).length}</td><td class="num">${money(value('cost_price', c))}</td><td class="num">${money(value('price', c))}</td></tr>`).concat(`<tr><td><b>Total</b></td><td class="num"><b>${S.products.length}</b></td><td class="num"><b>${money(value('cost_price'))}</b></td><td class="num"><b>${money(value('price'))}</b></td></tr>`))}</section>`;
   },
 
   settings() {
     const s = S.settings;
     return head('Shop details', 'Shown in the sidebar and on printed quotations.')
-      + `<form class="card" data-form="settings"><div class="grid"><label>Shop name<input name="shop_name" required value="${esc(s.shop_name)}"></label><label>Phone<input name="shop_phone" value="${esc(s.shop_phone)}"></label><label class="wide">Address<input name="shop_address" value="${esc(s.shop_address)}"></label></div><div class="err"></div><div class="foot"><button class="primary">Save details</button></div></form>`;
+      + `<form class="card" data-form="settings"><div class="grid"><label>Shop name<input name="shop_name" required value="${esc(s.shop_name)}"></label><label>Phone<input name="shop_phone" value="${esc(s.shop_phone)}"></label><label>GSTIN <small>(optional, printed on quotations)</small><input name="shop_gstin" maxlength="15" value="${esc(s.shop_gstin)}"></label><label>Address<input name="shop_address" value="${esc(s.shop_address)}"></label></div><div class="err"></div><div class="foot"><button class="primary">Save details</button></div></form>`;
   },
 };
 
@@ -183,7 +193,7 @@ function filtered() {
   return S.products.filter((p) => {
     if (ui.cat && p.category_id !== Number(ui.cat)) return false;
     if (ui.type && !p.type_ids.includes(Number(ui.type))) return false;
-    if (ui.status === 'todo' ? p.price != null && p.quantity != null : ui.status && status(p) !== ui.status) return false;
+    if (ui.status === 'todo' ? !todo(p) : ui.status && status(p) !== ui.status) return false;
     if (!words.length) return true;
     const hay = [p.label, p.code, p.size, p.notes, cat(p.category_id).name, S.suppliers.find((s) => s.id === p.supplier_id)?.name, ...p.type_ids.flatMap((t) => [type(t).name, type(t).examples])].join(' ').toLowerCase();
     return words.every((w) => hay.includes(w));
@@ -193,10 +203,11 @@ function results() {
   if (!S.products.length) return empty('No items yet', 'Start with photos. You can fill in the details whenever you have them.', addPhotosBtn);
   const list = filtered(), n = ui.compare.size;
   return `<div class="row" style="justify-content:space-between;margin-bottom:8px;min-height:40px"><span class="muted">${plural(list.length, 'item')}</span>${n ? `<span class="row">${n} ticked <button type="button" data-act="compare" ${n < 2 ? 'disabled' : ''}>Compare</button><button type="button" class="link" data-act="clearcompare">Clear</button></span>` : '<small class="muted tick">Tick items to compare them</small>'}</div>`
-    + (list.length ? table(['', 'Item', '>Price (₹)', '>Quantity', 'Status', 'Sell', '>Sold so far'], list.slice(0, ui.limit).map((p) => `<tr><td><input type="checkbox" data-cmp="${p.id}" ${ui.compare.has(p.id) ? 'checked' : ''} aria-label="Compare ${esc(p.label)}"></td><td>${itemCell(p)}</td>
-      <td class="num" data-l="Price (₹)"><input class="num" type="number" min="0" step="0.01" inputmode="decimal" data-k="price-${p.id}" data-inline="price" data-id="${p.id}" value="${p.price ?? ''}" placeholder="Add" aria-label="Price of ${esc(p.label)}"></td>
-      <td class="num" data-l="Quantity (${esc(p.unit)})"><input class="num" type="number" min="0" step="0.01" inputmode="decimal" data-k="quantity-${p.id}" data-inline="quantity" data-id="${p.id}" value="${p.quantity ?? ''}" placeholder="Add" aria-label="Quantity of ${esc(p.label)}"></td>
-      <td data-l="Status">${badge(p)}</td><td class="sellcol"><form class="sell" data-form="sell" data-id="${p.id}"><input name="quantity" type="number" min="0.01" step="0.01" inputmode="decimal" data-k="sell-${p.id}" placeholder="Qty" aria-label="Quantity of ${esc(p.label)} to sell" ${p.quantity > 0 ? '' : 'disabled'}><button class="primary" ${p.quantity > 0 ? '' : 'disabled'}>Sell</button></form></td><td class="num" data-l="Sold so far">${num(p.sold)}</td></tr>`), 'stock')
+    + (list.length ? table(['', 'Item', `>Cost price ₹<br>${NO_GST}`, `>Sale price ₹<br>${NO_GST}`, '>Customer pays<br><small>with GST</small>', '>Profit<br><small>per unit</small>', '>Quantity', 'Sell', '>Sold<br><small>so far</small>'], list.slice(0, ui.limit).map((p) => `<tr><td><input type="checkbox" data-cmp="${p.id}" ${ui.compare.has(p.id) ? 'checked' : ''} aria-label="Compare ${esc(p.label)}"></td><td>${itemCell(p)}</td>
+      <td class="num" data-l="Cost price ₹ (without GST)"><input class="num" type="number" min="0" step="0.01" inputmode="decimal" data-k="cost_price-${p.id}" data-inline="cost_price" data-id="${p.id}" value="${p.cost_price ?? ''}" placeholder="Add" aria-label="Cost price of ${esc(p.label)}, without GST"></td>
+      <td class="num" data-l="Sale price ₹ (without GST)"><input class="num" type="number" min="0" step="0.01" inputmode="decimal" data-k="price-${p.id}" data-inline="price" data-id="${p.id}" value="${p.price ?? ''}" placeholder="Add" aria-label="Sale price of ${esc(p.label)}, without GST"></td>
+      <td class="num" data-l="Customer pays (with GST)">${p.price == null ? '–' : money(withGst(p.price, p.gst_rate))}<br><small class="muted">${num(p.gst_rate)}% GST</small></td><td class="num" data-l="Profit per unit">${p.price == null || p.cost_price == null ? '–' : profitText(r2(p.price - p.cost_price))}</td>
+      <td class="num" data-l="Quantity (${esc(p.unit)})"><input class="num" type="number" min="0" step="0.01" inputmode="decimal" data-k="quantity-${p.id}" data-inline="quantity" data-id="${p.id}" value="${p.quantity ?? ''}" placeholder="Add" aria-label="Quantity of ${esc(p.label)}"><br>${badge(p)}</td><td class="sellcol"><form class="sell" data-form="sell" data-id="${p.id}"><input name="quantity" type="number" min="0.01" step="0.01" inputmode="decimal" data-k="sell-${p.id}" placeholder="Qty" aria-label="Quantity of ${esc(p.label)} to sell" ${p.quantity > 0 ? '' : 'disabled'}><button class="primary" ${p.quantity > 0 ? '' : 'disabled'}>Sell</button></form>${p.quantity > 0 && p.price != null ? `<button type="button" class="link small" data-act="sellat" data-id="${p.id}">Sell at another price</button>` : ''}</td><td class="num" data-l="Sold so far">${num(p.sold)}</td></tr>`), 'stock')
       + (list.length > ui.limit ? '<br><button type="button" data-act="more">Show more items</button>' : '')
       : empty('No items match', 'Try fewer words or clear the filters.', '<button type="button" data-act="show">Clear filters</button>'));
 }
@@ -229,21 +240,38 @@ function confirmBox(title, msg, label, fn) {
 const typeChecks = (catId, sel) => groups(catId).map(([g, ts]) => `<fieldset><legend>${esc(g)}</legend><div class="checks">${ts.map((t) => `<label><input type="checkbox" name="type_ids" value="${t.id}" ${sel.includes(t.id) ? 'checked' : ''}>${esc(t.name)}</label>`).join('')}</div></fieldset>`).join('') || '<p class="muted">This category has no types.</p>';
 const sizeList = (catId) => typesOf(catId).filter((t) => /size/i.test(t.grp)).flatMap((t) => t.examples.split(',')).map((s) => s.trim()).filter(Boolean).map((s) => `<option value="${esc(s)}">`).join('');
 function editItem(id) {
-  const p = id ? prod(id) : { category_id: Number(ui.cat) || S.categories[0].id, type_ids: ui.type ? [Number(ui.type)] : [], photos: [], unit: 'piece', low_level: 5 };
+  const p = id ? prod(id) : { category_id: Number(ui.cat) || S.categories[0].id, type_ids: ui.type ? [Number(ui.type)] : [], photos: [], unit: 'piece', low_level: 5, gst_rate: 18 };
   const v = (k) => esc(p[k]);
-  open(`<form data-form="item" data-id="${id ?? ''}"><h2>${id ? esc(p.label) : 'Add item'}</h2>
+  open(`<form data-form="item" data-calc="unit" data-id="${id ?? ''}"><h2>${id ? esc(p.label) : 'Add item'}</h2>
     ${id ? `<div class="shots">${p.photos.map((f) => `<div><img src="/photos/${esc(f.file)}" alt=""><button type="button" class="link danger" data-act="delphoto" data-id="${f.id}" data-item="${id}">Remove</button></div>`).join('')}<label class="btn">Add photo<input type="file" accept="image/*" multiple data-up="more" data-id="${id}"></label></div><br>` : ''}
     <div class="grid"><label>Name <small>(optional)</small><input name="name" value="${v('name')}"></label><label>Code <small>(optional)</small><input name="code" value="${v('code')}"></label>
     <label>Category<select name="category_id">${options(S.categories, p.category_id)}</select></label><label>Size <small>(optional)</small><input name="size" list="sizes" value="${v('size')}"><datalist id="sizes">${sizeList(p.category_id)}</datalist></label>
-    <label>Price per unit, ₹ <small>(optional)</small><input name="price" type="number" min="0" step="0.01" value="${v('price')}"></label><label>Quantity <small>(optional)</small><input name="quantity" type="number" min="0" step="0.01" value="${v('quantity')}"></label>
+    <fieldset class="wide prices"><legend>Price per unit <small>(optional)</small></legend><div class="grid"><label>Cost price, ₹ <small>(what you pay, without GST)</small><input name="cost_price" type="number" min="0" step="0.01" value="${v('cost_price')}"></label>
+    <label>GST rate<select name="gst_rate">${[...new Set([...GST_RATES, p.gst_rate])].sort((a, b) => a - b).map((g) => `<option value="${g}" ${g === p.gst_rate ? 'selected' : ''}>${g}%</option>`).join('')}</select></label>
+    <label>Sale price, ₹ <small>(without GST)</small><input name="price" type="number" min="0" step="0.01" value="${v('price')}"></label>
+    <label>Customer pays, ₹ <small>(with GST)</small><input data-gross type="number" min="0" step="0.01"></label></div><p class="sum" data-sum aria-live="polite"></p></fieldset>
+    <label>Quantity <small>(optional)</small><input name="quantity" type="number" min="0" step="0.01" value="${v('quantity')}"></label>
     <label>Sold by<select name="unit">${[...new Set(['piece', 'box', 'sq ft', 'sq m', 'set', 'bag', p.unit])].map((u) => `<option ${u === p.unit ? 'selected' : ''}>${esc(u)}</option>`).join('')}</select></label><label>Warn when stock reaches<input name="low_level" type="number" min="0" step="0.01" value="${v('low_level')}"></label>
     <label>Supplier <small>(optional)</small><select name="supplier_id">${options(S.suppliers, p.supplier_id, 'Not specified')}</select></label><label>Notes <small>(optional)</small><input name="notes" value="${v('notes')}"></label>
     <div class="wide" id="types">${typeChecks(p.category_id, p.type_ids)}</div></div>${foot('Save item', id ? `<button type="button" class="danger" data-act="delitem" data-id="${id}">Delete item</button>` : '')}</form>`);
+  calc($('form', dialog));
 }
 function sellBox(p, qty) {
-  open(`<form data-form="sellprice" data-id="${p.id}"><h2>Sell ${esc(p.label)}</h2><div class="grid"><label>Quantity (${num(p.quantity)} in stock)<input name="quantity" type="number" min="0.01" step="0.01" required value="${esc(qty)}"></label><label>Price per unit, ₹<input name="price" type="number" min="0" step="0.01" required autofocus value="${p.price ?? ''}"></label></div>${foot('Sell')}</form>`);
+  open(`<form data-form="sellprice" data-calc="sale" data-id="${p.id}"><h2>Sell ${esc(p.label)}</h2><div class="grid"><label>Quantity (${num(p.quantity)} in stock)<input name="quantity" type="number" min="0.01" step="0.01" required value="${esc(qty)}"></label><label>Sale price per unit, ₹ <small>(without GST)</small><input name="price" type="number" min="0" step="0.01" required autofocus value="${p.price ?? ''}"></label><label>GST rate<input value="${num(p.gst_rate)}%" disabled></label><label>Customer pays per unit, ₹ <small>(with GST)</small><input data-gross type="number" min="0" step="0.01"></label></div><p class="sum" data-sum aria-live="polite"></p>${foot('Sell')}</form>`);
+  calc($('form', dialog));
 }
-const quoteLine = (i) => { const p = i && prod(i.product_id); return `<div class="grid" data-line style="grid-template-columns:minmax(0,3fr) 1fr 1.2fr auto;gap:8px;margin-bottom:8px"><input name="product" list="plist" required autocomplete="off" placeholder="Item name or code" aria-label="Item" value="${p ? esc(pick(p)) : ''}"><input name="quantity" type="number" min="0.01" step="0.01" required placeholder="Qty" aria-label="Quantity" value="${i?.quantity ?? ''}"><input name="price" type="number" min="0" step="0.01" required placeholder="Price ₹" aria-label="Price" value="${i?.price ?? ''}"><button type="button" class="link danger" data-act="delline" aria-label="Remove line">✕</button></div>`; };
+// Links the "without GST" and "with GST" boxes (type in either one) and spells out the result underneath.
+function calc(form, from) {
+  const p = prod(form.dataset.id), el = form.elements, sale = form.dataset.calc === 'sale', gross = $('[data-gross]', form), val = (i) => (i.value === '' ? null : Number(i.value));
+  const rate = sale ? p.gst_rate : Number(el.gst_rate.value);
+  if (from === gross) el.price.value = gross.value === '' ? '' : r2(gross.value / (1 + rate / 100));
+  const price = val(el.price), cost = sale ? p.cost_price : val(el.cost_price), n = sale ? val(el.quantity) ?? 0 : 1;
+  if (from !== gross) gross.value = price == null ? '' : withGst(price, rate);
+  const amount = r2((price ?? 0) * n);
+  $('[data-sum]', form).innerHTML = price == null ? 'Type either sale price box. The other one fills in by itself.'
+    : `${money(amount)} + ${money(r2((amount * rate) / 100))} GST = <b>customer pays ${money(withGst(amount, rate))}</b><br>${cost == null ? 'Add a cost price to see the profit.' : `${amount < r2(cost * n) ? 'Below cost price:' : 'Your profit:'} ${profitText(r2(amount - r2(cost * n)))} <span class="muted">(GST is not counted as profit)</span>`}`;
+}
+const quoteLine = (i) => { const p = i && prod(i.product_id); return `<div class="grid" data-line style="grid-template-columns:minmax(0,3fr) 1fr 1.2fr auto;gap:8px;margin-bottom:8px"><input name="product" list="plist" required autocomplete="off" placeholder="Item name or code" aria-label="Item" value="${p ? esc(pick(p)) : ''}"><input name="quantity" type="number" min="0.01" step="0.01" required placeholder="Qty" aria-label="Quantity" value="${i?.quantity ?? ''}"><input name="price" type="number" min="0" step="0.01" required placeholder="Price ₹" aria-label="Price per unit without GST" value="${i?.price ?? ''}"><button type="button" class="link danger" data-act="delline" aria-label="Remove line">✕</button></div>`; };
 const nameBox = (title, form, x, extra = '') => open(`<form data-form="${form}" ${x.attrs ?? ''}><h2>${esc(title)}</h2><div class="grid"><label class="wide">Name<input name="name" required autofocus value="${esc(x.name)}"></label>${extra}</div>${foot('Save')}</form>`);
 
 // ---- actions ----
@@ -255,7 +283,7 @@ const acts = {
   clearcompare: () => { ui.compare.clear(); drawResults(); },
   compare() {
     const ps = [...ui.compare].map(prod), row = (l, f) => `<tr><th>${l}</th>${ps.map((p) => `<td>${f(p)}</td>`).join('')}</tr>`;
-    open(`<div class="in"><h2>Compare items</h2><div class="table"><table><tbody>${row('Photo', (p) => (p.photos[0] ? `<img class="pic" style="min-width:140px" src="/photos/${esc(p.photos[0].file)}" alt="">` : 'No photo'))}${row('Item', (p) => `<b>${esc(p.label)}</b>`)}${row('Code', (p) => esc(p.code || '–'))}${row('Category', (p) => esc(cat(p.category_id).name))}${row('Types', (p) => esc(p.type_ids.map((t) => type(t).name).join(', ') || '–'))}${row('Size', (p) => esc(p.size || '–'))}${row('Price', (p) => money(p.price))}${row('Quantity', (p) => `${num(p.quantity)} ${esc(p.unit)}`)}${row('Status', badge)}${row('Sold so far', (p) => num(p.sold))}</tbody></table></div><div class="foot"><button type="button" class="primary" data-act="close">Done</button></div></div>`);
+    open(`<div class="in"><h2>Compare items</h2><div class="table"><table><tbody>${row('Photo', (p) => (p.photos[0] ? `<img class="pic" style="min-width:140px" src="/photos/${esc(p.photos[0].file)}" alt="">` : 'No photo'))}${row('Item', (p) => `<b>${esc(p.label)}</b>`)}${row('Code', (p) => esc(p.code || '–'))}${row('Category', (p) => esc(cat(p.category_id).name))}${row('Types', (p) => esc(p.type_ids.map((t) => type(t).name).join(', ') || '–'))}${row('Size', (p) => esc(p.size || '–'))}${row('Cost price, without GST', (p) => money(p.cost_price))}${row('Sale price, without GST', (p) => money(p.price))}${row('Customer pays, with GST', (p) => `${p.price == null ? '–' : money(withGst(p.price, p.gst_rate))} (${num(p.gst_rate)}%)`)}${row('Profit per unit', (p) => (p.price == null || p.cost_price == null ? '–' : profitText(r2(p.price - p.cost_price))))}${row('Quantity', (p) => `${num(p.quantity)} ${esc(p.unit)}`)}${row('Status', badge)}${row('Sold so far', (p) => num(p.sold))}</tbody></table></div><div class="foot"><button type="button" class="primary" data-act="close">Done</button></div></div>`);
   },
   delitem: (d) => { const p = prod(d.id); confirmBox(`Delete ${p.label}?`, 'The item and its photos will be removed for good. Past sales stay in your history.', 'Delete item', () => api('DELETE', `/api/products/${p.id}`)); },
   async delphoto(d) { await api('DELETE', `/api/photos/${d.id}`); await refresh(); editPhotos(d.item); },
@@ -278,11 +306,12 @@ const acts = {
   async quote(d) {
     if (!S.products.length) throw new Error('Add an item to stock before making a quotation.');
     const x = d.id ? (await api('GET', '/api/quotations')).find((q) => q.id === Number(d.id)) : { items: [null] };
-    open(`<form data-form="quote" data-id="${x.id ?? ''}"><h2>${x.id ? 'Edit quotation' : 'New quotation'}</h2><div class="grid"><label>Customer<input name="customer" required value="${esc(x.customer)}"></label><label>Phone <small>(optional)</small><input name="phone" value="${esc(x.phone)}"></label></div><br><h3>Items</h3><br><div id="lines">${x.items.map(quoteLine).join('')}</div><button type="button" data-act="addline">Add another item</button><br><br><label>Notes <small>(optional)</small><input name="notes" value="${esc(x.notes)}"></label>${foot('Save quotation')}${productList()}</form>`);
+    open(`<form data-form="quote" data-id="${x.id ?? ''}"><h2>${x.id ? 'Edit quotation' : 'New quotation'}</h2><div class="grid"><label>Customer<input name="customer" required value="${esc(x.customer)}"></label><label>Phone <small>(optional)</small><input name="phone" value="${esc(x.phone)}"></label></div><br><h3>Items</h3><p class="muted">Enter prices without GST. GST is added on the quotation at each item's own rate.</p><br><div id="lines">${x.items.map(quoteLine).join('')}</div><button type="button" data-act="addline">Add another item</button><br><br><label>Notes <small>(optional)</small><input name="notes" value="${esc(x.notes)}"></label>${foot('Save quotation')}${productList()}</form>`);
   },
   addline: () => { $('#lines').insertAdjacentHTML('beforeend', quoteLine()); $('#lines').lastElementChild.firstElementChild.focus(); },
   delline: (d, el) => { if ($('#lines').children.length > 1) el.closest('[data-line]').remove(); },
   delquote: (d) => confirmBox('Delete this quotation?', 'This cannot be undone.', 'Delete', async () => { await api('DELETE', `/api/quotations/${d.id}`); location.hash = '#/quotations'; }),
+  sellat: (d) => sellBox(prod(d.id), $(`[data-k="sell-${d.id}"]`, main).value),
   sellquote: (d) => { open(`<form data-form="sellquote" data-id="${d.id}"><h2>Mark as sold?</h2><p>Every item on this quotation will be taken out of stock at the quoted price.</p>${foot('Mark as sold')}</form>`); },
   print: () => window.print(),
 };
@@ -324,7 +353,7 @@ const bad = (m) => { throw new Error(m); };
 async function sellNow(p, body, done) {
   const r = await api('POST', '/api/sales', { product_id: p.id, ...body });
   done(); await refresh();
-  toast(`Sold ${num(Number(body.quantity))} ${p.unit === "piece" ? "" : `${p.unit} `}of ${p.label}. ${num(r.left)} left.`, { undo: async () => { await api('POST', `/api/sales/${r.id}/undo`); await refresh(); toast('Sale cancelled and stock put back'); } });
+  toast(`Sold ${num(Number(body.quantity))} ${p.unit === "piece" ? "" : `${p.unit} `}of ${p.label}. Customer pays ${money(r.paid)} with GST. ${num(r.left)} left.`, { undo: async () => { await api('POST', `/api/sales/${r.id}/undo`); await refresh(); toast('Sale cancelled and stock put back'); } });
 }
 
 // Redraw only the photo strip so unsaved text in the item form is kept.
@@ -360,7 +389,7 @@ document.addEventListener('submit', async (e) => {
   if (btn.disabled) return; btn.disabled = true; if (err) err.textContent = '';
   try { await forms[form.dataset.form](Object.fromEntries(new FormData(form)), form); } catch (x) { if (err) err.textContent = x.message; else toast(x.message, { bad: true }); } finally { btn.disabled = false; }
 });
-document.addEventListener('input', (e) => { if (e.target.dataset.f === 'search') { ui.search = e.target.value; ui.limit = 100; drawResults(); } });
+document.addEventListener('input', (e) => { if (e.target.dataset.f === 'search') { ui.search = e.target.value; ui.limit = 100; drawResults(); } const c = e.target.closest('[data-calc]'); if (c) calc(c, e.target); });
 document.addEventListener('change', (e) => run(async () => {
   const el = e.target, d = el.dataset;
   if (d.up) { const files = [...el.files]; el.value = ''; return takePhotos(d.up, d.id, files); }
@@ -370,7 +399,7 @@ document.addEventListener('change', (e) => run(async () => {
   if (d.cmp) { ui.compare[el.checked ? 'add' : 'delete'](Number(d.cmp)); return drawResults(); }
   if (d.inline) {
     try { await api('PATCH', `/api/products/${d.id}`, { [d.inline]: el.value }); el.defaultValue = el.value; } catch (x) { el.value = el.defaultValue; throw x; }
-    await refresh(); return toast(`${d.inline === 'price' ? 'Price' : 'Quantity'} saved`);
+    await refresh(); return toast(`${{ price: 'Sale price', cost_price: 'Cost price', quantity: 'Quantity' }[d.inline]} saved`);
   }
   // Only the chosen category's types are ever offered.
   if (el.name === 'category_id') { $('#types').innerHTML = typeChecks(el.value, []); $('#sizes').innerHTML = sizeList(el.value); }

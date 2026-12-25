@@ -50,7 +50,8 @@ th { font-size: 13px; color: var(--muted); font-weight: 600; background: #f5f0e3
 .badge { display: inline-block; font-size: 13px; font-weight: 600; padding: 2px 9px; border-radius: 5px; white-space: nowrap; }
 .out { color: var(--red); background: var(--red-bg); } .low { color: var(--amber); background: var(--amber-bg); } .ok { color: var(--ok); background: var(--ok-bg); } .unset { color: var(--muted); background: #eeeadf; }
 .filters { display: grid; grid-template-columns: 2fr 1fr 1.3fr 1fr; gap: 10px; margin-bottom: 14px; }
-.bar { height: 8px; background: var(--green-2); border-radius: 0 4px 4px 0; min-width: 2px; } .cancelled td { color: var(--muted); } .cancelled .strike { text-decoration: line-through; }
+.gain { color: var(--ok); } .loss { color: var(--red); } .sum { margin-top: 12px; } .prices { background: #faf6ea; margin: 0; } th small { font-weight: 400; } .small { font-size: 13px; min-height: 28px; padding: 2px 0; }
+.stock th, .stock td { padding: 9px 7px; } .stock td input.num { width: 82px; } .stock .badge { margin-top: 5px; } .cancelled td { color: var(--muted); } .cancelled .strike { text-decoration: line-through; }
 
 .tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 16px; }
 .tile { background: var(--card); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; display: flex; flex-direction: column; } .tile > a { text-decoration: none; color: inherit; }

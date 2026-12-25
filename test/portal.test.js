@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { createApp } from '../server.js';
 
 let server, base, dir;
@@ -130,4 +131,65 @@ test('password is enforced when set', async () => {
   const codes = [(await fetch(url)).status, (await fetch(url, auth('nope'))).status, (await fetch(url, auth('test-only'))).status];
   s.closeAllConnections(); await new Promise((r) => s.close(r)); fs.rmSync(d, { recursive: true, force: true });
   assert.deepEqual(codes, [401, 401, 200]);
+});
+
+test('profit is sale price minus cost price, and GST stays out of it', async () => {
+  const id = await add({ name: 'GVT 2x4', cost_price: 60, price: 85.5, gst_rate: 18, quantity: 50 });
+  const r = await ok('POST', '/api/sales', { product_id: id, quantity: 10 });
+  assert.equal(r.paid, 1008.9);
+  const s = (await ok('GET', '/api/sales')).find((x) => x.id === r.id);
+  assert.deepEqual([s.total, s.gst, s.paid, s.profit], [855, 153.9, 1008.9, 255]);
+  const low = await ok('POST', '/api/sales', { product_id: id, quantity: 1, price: 50 });
+  await ok('PATCH', `/api/products/${id}`, { cost_price: 70, gst_rate: 5 });
+  const all = await ok('GET', '/api/sales');
+  assert.equal(all.find((x) => x.id === low.id).profit, -10);
+  assert.equal(all.find((x) => x.id === r.id).profit, 255, 'past profit must not change');
+  for (const gst_rate of [-1, 101, '', 'x']) assert.equal((await call('PATCH', `/api/products/${id}`, { gst_rate })).status, 400);
+  assert.equal((await call('PATCH', `/api/products/${id}`, { cost_price: -1 })).status, 400);
+});
+
+test('a missing cost is reported, then filled into earlier sales once entered', async () => {
+  const id = await add({ name: 'No cost yet', price: 100, quantity: 5 });
+  const mine = async () => (await ok('GET', '/api/reports')).products.find((x) => x.name === 'No cost yet');
+  await ok('POST', '/api/sales', { product_id: id, quantity: 2 });
+  assert.deepEqual([(await mine()).profit, (await mine()).no_cost], [null, 1]);
+  await ok('POST', `/api/products/${id}/stock`, { quantity: 1, cost_price: 80 });
+  assert.deepEqual([(await mine()).profit, (await mine()).no_cost], [40, 0]);
+});
+
+test('report totals match the sales list', async () => {
+  const live = (await ok('GET', '/api/sales')).filter((s) => !s.cancelled), r = await ok('GET', '/api/reports');
+  const sum = (list, k) => Math.round(list.reduce((n, x) => n + (x[k] ?? 0), 0) * 100) / 100;
+  for (const k of ['total', 'gst', 'paid', 'profit']) {
+    assert.equal(Math.round(r[k] * 100) / 100, sum(live, k), k);
+    assert.equal(sum(r.rates, k), sum(live, k), `${k} by rate`);
+  }
+});
+
+test('a quotation keeps its quoted GST rate when sold', async () => {
+  const id = await add({ name: 'Q', cost_price: 60, price: 100, gst_rate: 18, quantity: 5 });
+  const { id: qid } = await ok('POST', '/api/quotations', { customer: 'C', items: [{ product_id: id, quantity: 2, price: 90 }] });
+  const x = (await ok('GET', '/api/quotations')).find((y) => y.id === qid);
+  assert.deepEqual([x.total, x.gst, x.paid], [180, 32.4, 212.4]);
+  await ok('PATCH', `/api/products/${id}`, { gst_rate: 5 });
+  await ok('POST', `/api/quotations/${qid}/sell`);
+  const s = (await ok('GET', '/api/sales')).find((y) => y.quotation_id === qid);
+  assert.deepEqual([s.paid, s.profit], [212.4, 60]);
+});
+
+test('a database from before cost and GST is upgraded without changing old sales', async () => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'portal-'));
+  const boot = async () => { const s = createApp({ dataDir: d }); await new Promise((r) => s.listen(0, '127.0.0.1', r)); return s; };
+  const stop = async (s) => { s.closeAllConnections(); await new Promise((r) => s.close(r)); };
+  await stop(await boot());
+  const db = new DatabaseSync(path.join(d, 'stock.db'));
+  for (const [t, c] of [['products', 'cost_paise'], ['products', 'gst_rate'], ['sales', 'cost_paise'], ['sales', 'gst_rate'], ['sales', 'gst_paise'], ['quotation_items', 'gst_rate']]) db.exec(`ALTER TABLE ${t} DROP COLUMN ${c}`);
+  db.exec("INSERT INTO products (category_id, name, price_paise, quantity, created_at) VALUES (1, 'Old', 5000, 7, '2026-01-01')");
+  db.exec("INSERT INTO sales (product_id, product_name, category_name, unit, quantity, price_paise, total_paise, created_at) VALUES (1, 'Old', 'Tiles', 'piece', 2, 5000, 10000, '2026-01-01')");
+  db.close();
+  const s = await boot(), url = `http://127.0.0.1:${s.address().port}/api/`;
+  const p = (await (await fetch(url + 'state')).json()).products[0], sale = (await (await fetch(url + 'sales')).json())[0];
+  await stop(s); fs.rmSync(d, { recursive: true, force: true });
+  assert.deepEqual([p.price, p.quantity, p.cost_price, p.gst_rate], [50, 7, null, 18]);
+  assert.deepEqual([sale.total, sale.gst, sale.paid, sale.profit], [100, 0, 100, null]);
 });

@@ -28,7 +28,9 @@ function number(v, label, { min = 0, above } = {}) {
   return n;
 }
 const quantity = (v, label = 'Quantity') => number(round2(number(v, label, { above: 0 })), label, { above: 0 });
-const paise = (v) => Math.round(number(v, 'Price') * 100);
+const paise = (v, label = 'Price') => Math.round(number(v, label) * 100);
+const gstOn = (amountPaise, rate) => Math.round((amountPaise * rate) / 100);
+const gstRate = (v) => { const n = round2(number(v, 'GST rate')); return n > 100 ? bad('GST rate must be 100 or less.') : n; };
 const rupees = (p) => (p === null ? null : p / 100);
 const now = () => new Date().toISOString();
 
@@ -63,7 +65,7 @@ export function createApp({ dataDir, password = '', localOnly = true }) {
     }
   }
 
-  function sell({ product_id, quantity: qty, price }, customer = '', quotationId = null) {
+  function sell({ product_id, quantity: qty, price }, customer = '', quotationId = null, rate = null) {
     const p = find('products', product_id, 'Product');
     const n = quantity(qty);
     if (p.quantity === null) bad(`Enter the stock quantity of ${nameOf(p)} before selling it.`);
@@ -72,11 +74,13 @@ export function createApp({ dataDir, password = '', localOnly = true }) {
     const done = q.run('UPDATE products SET quantity = ROUND(quantity - ?1, 2) WHERE id = ?2 AND quantity >= ?1', n, p.id);
     if (!done.changes) throw new HttpError(409, `Only ${p.quantity} ${p.unit} of ${nameOf(p)} in stock.`);
     const left = find('products', p.id, 'Product').quantity;
-    const id = q.insert(`INSERT INTO sales (product_id, product_name, category_name, unit, quantity, price_paise, total_paise, customer, quotation_id, created_at)
-      VALUES (?,?,?,?,?,?,?,?,?,?)`, p.id, nameOf(p), find('categories', p.category_id, 'Category').name, p.unit, n, each,
-      Math.round(n * each), text(customer), quotationId, now());
+    const total = Math.round(n * each), gst = gstOn(total, rate ?? p.gst_rate);
+    // Cost and GST are copied onto the sale, so later price changes never alter past profit.
+    const id = q.insert(`INSERT INTO sales (product_id, product_name, category_name, unit, quantity, price_paise, total_paise, customer, quotation_id, created_at, cost_paise, gst_rate, gst_paise)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`, p.id, nameOf(p), find('categories', p.category_id, 'Category').name, p.unit, n, each,
+      total, text(customer), quotationId, now(), p.cost_paise, rate ?? p.gst_rate, gst);
     move(p, -n, left, 'Sale');
-    return { id, left };
+    return { id, left, paid: rupees(total + gst) };
   }
 
   function saveQuotation(id, b) {
@@ -89,8 +93,8 @@ export function createApp({ dataDir, password = '', localOnly = true }) {
     } else id = q.insert('INSERT INTO quotations (customer, phone, notes, created_at) VALUES (?,?,?,?)', customer, text(b.phone), text(b.notes, 1000), now());
     for (const it of b.items) {
       const p = find('products', it.product_id, 'Product');
-      q.run('INSERT INTO quotation_items (quotation_id, product_id, product_name, unit, quantity, price_paise) VALUES (?,?,?,?,?,?)',
-        id, p.id, nameOf(p), p.unit, quantity(it.quantity), paise(it.price));
+      q.run('INSERT INTO quotation_items (quotation_id, product_id, product_name, unit, quantity, price_paise, gst_rate) VALUES (?,?,?,?,?,?,?)',
+        id, p.id, nameOf(p), p.unit, quantity(it.quantity), paise(it.price), p.gst_rate);
     }
     return { id };
   }
@@ -100,14 +104,15 @@ export function createApp({ dataDir, password = '', localOnly = true }) {
     return [d('from', '0000'), d('to', '9999')];
   };
   const salesIn = (u) => q.all('SELECT * FROM sales WHERE created_at >= ? AND created_at < ? ORDER BY id DESC', ...range(u))
-    .map(({ price_paise, total_paise, ...s }) => ({ ...s, price: rupees(price_paise), total: rupees(total_paise) }));
+    .map(({ price_paise, total_paise, gst_paise, cost_paise, ...s }) => ({ ...s, price: rupees(price_paise), total: rupees(total_paise), gst: rupees(gst_paise),
+      paid: rupees(total_paise + gst_paise), cost_price: rupees(cost_paise), profit: cost_paise === null ? null : rupees(total_paise - Math.round(s.quantity * cost_paise)) }));
 
   function products() {
     const group = (rows, key) => rows.reduce((m, r) => m.set(r.product_id, [...(m.get(r.product_id) ?? []), key(r)]), new Map());
     const types = group(q.all('SELECT * FROM product_types'), (r) => r.type_id);
     const photos = group(q.all('SELECT * FROM product_photos ORDER BY id'), (r) => ({ id: r.id, file: r.file }));
     const sold = new Map(q.all('SELECT product_id, ROUND(SUM(quantity), 2) n FROM sales WHERE cancelled = 0 GROUP BY product_id').map((r) => [r.product_id, r.n]));
-    return q.all('SELECT * FROM products ORDER BY id DESC').map(({ price_paise, ...p }) => ({ ...p, label: nameOf(p), price: rupees(price_paise),
+    return q.all('SELECT * FROM products ORDER BY id DESC').map(({ price_paise, cost_paise, ...p }) => ({ ...p, label: nameOf(p), price: rupees(price_paise), cost_price: rupees(cost_paise),
       type_ids: types.get(p.id) ?? [], photos: photos.get(p.id) ?? [], sold: sold.get(p.id) ?? 0 }));
   }
   const settings = () => Object.fromEntries(q.all("SELECT key, value FROM settings WHERE key LIKE 'shop_%'").map((r) => [r.key, r.value]));
@@ -125,7 +130,7 @@ export function createApp({ dataDir, password = '', localOnly = true }) {
 
     'PUT /api/settings': ({ b }) => q.tx(() => {
       required(b.shop_name, 'Shop name');
-      for (const k of ['shop_name', 'shop_phone', 'shop_address']) q.run('UPDATE settings SET value = ? WHERE key = ?', text(b[k], 400), k);
+      for (const k of ['shop_name', 'shop_phone', 'shop_address', 'shop_gstin']) q.run('UPDATE settings SET value = ? WHERE key = ?', text(b[k], 400), k);
     }),
 
     'POST /api/products': ({ b }) => q.tx(() => {
@@ -157,6 +162,7 @@ export function createApp({ dataDir, password = '', localOnly = true }) {
       const s = b.supplier_id ? find('suppliers', b.supplier_id, 'Supplier') : null;
       const left = round2((p.quantity ?? 0) + n);
       q.run('UPDATE products SET quantity = ?, supplier_id = COALESCE(?, supplier_id) WHERE id = ?', left, s?.id ?? null, id);
+      if (!blank(b.cost_price)) updateProduct(id, { cost_price: b.cost_price });
       move(p, n, left, 'Received', s?.name, text(b.note));
       return { left };
     }),
@@ -208,10 +214,14 @@ export function createApp({ dataDir, password = '', localOnly = true }) {
     'DELETE /api/suppliers/:id': ({ id }) => { find('suppliers', id, 'Supplier'); q.run('DELETE FROM suppliers WHERE id = ?', id); },
 
     'GET /api/quotations': () => {
-      const items = q.all('SELECT * FROM quotation_items ORDER BY id').map(({ price_paise, ...i }) => ({ ...i, price: rupees(price_paise), total: rupees(Math.round(i.quantity * price_paise)) }));
+      const items = q.all('SELECT * FROM quotation_items ORDER BY id').map(({ price_paise, ...i }) => {
+        const total = Math.round(i.quantity * price_paise);
+        return { ...i, price: rupees(price_paise), total: rupees(total), gst: rupees(gstOn(total, i.gst_rate)) };
+      });
       return q.all('SELECT * FROM quotations ORDER BY id DESC').map((x) => {
         const mine = items.filter((i) => i.quotation_id === x.id);
-        return { ...x, items: mine, total: round2(mine.reduce((s, i) => s + i.total, 0)) };
+        const sum = (k) => round2(mine.reduce((s, i) => s + i[k], 0));
+        return { ...x, items: mine, total: sum('total'), gst: sum('gst'), paid: round2(sum('total') + sum('gst')) };
       });
     },
     'POST /api/quotations': ({ b }) => q.tx(() => saveQuotation(null, b)),
@@ -223,17 +233,20 @@ export function createApp({ dataDir, password = '', localOnly = true }) {
       if (x.status === 'sold') bad('This quotation is already sold.');
       for (const i of q.all('SELECT * FROM quotation_items WHERE quotation_id = ?', id)) {
         if (!i.product_id) bad(`${i.product_name} was deleted from stock. Edit the quotation first.`);
-        sell({ product_id: i.product_id, quantity: i.quantity, price: i.price_paise / 100 }, x.customer, id);
+        sell({ product_id: i.product_id, quantity: i.quantity, price: i.price_paise / 100 }, x.customer, id, i.gst_rate);
       }
       q.run("UPDATE quotations SET status = 'sold' WHERE id = ?", id);
     }),
 
     'GET /api/reports': ({ u }) => {
       const r = range(u);
-      const by = (col) => q.all(`SELECT ${col} name, ROUND(SUM(quantity), 2) quantity, SUM(total_paise) / 100.0 total FROM sales
-        WHERE cancelled = 0 AND created_at >= ? AND created_at < ? GROUP BY ${col} ORDER BY total DESC LIMIT 20`, ...r);
-      return { ...q.get(`SELECT COUNT(*) count, COALESCE(SUM(total_paise), 0) / 100.0 total FROM sales
-        WHERE cancelled = 0 AND created_at >= ? AND created_at < ?`, ...r), categories: by('category_name'), products: by('product_name') };
+      // Profit = sale price - cost price, both without GST. Sales with no cost price are counted in no_cost instead.
+      const sums = `COUNT(*) count, COALESCE(SUM(total_paise), 0) / 100.0 total, COALESCE(SUM(gst_paise), 0) / 100.0 gst,
+        COALESCE(SUM(total_paise + gst_paise), 0) / 100.0 paid, COUNT(*) - COUNT(cost_paise) no_cost,
+        SUM(CASE WHEN cost_paise IS NOT NULL THEN total_paise - ROUND(quantity * cost_paise) END) / 100.0 profit`;
+      const where = 'FROM sales WHERE cancelled = 0 AND created_at >= ? AND created_at < ?';
+      const by = (col) => q.all(`SELECT ${col} name, ROUND(SUM(quantity), 2) quantity, ${sums} ${where} GROUP BY ${col} ORDER BY total DESC LIMIT 20`, ...r);
+      return { ...q.get(`SELECT ${sums} ${where}`, ...r), rates: q.all(`SELECT gst_rate rate, ${sums} ${where} GROUP BY gst_rate ORDER BY gst_rate`, ...r), categories: by('category_name'), products: by('product_name') };
     },
   };
 
@@ -250,6 +263,13 @@ export function createApp({ dataDir, password = '', localOnly = true }) {
     if ('notes' in b) set('notes', text(b.notes, 1000));
     if ('unit' in b) set('unit', text(b.unit, 20) || 'piece');
     if ('price' in b) set('price_paise', blank(b.price) ? null : paise(b.price));
+    if ('cost_price' in b) {
+      const cost = blank(b.cost_price) ? null : paise(b.cost_price, 'Cost price');
+      set('cost_paise', cost);
+      // First time a cost is entered: complete earlier sales that had none, so their profit can be shown.
+      if (p.cost_paise === null && cost !== null) q.run('UPDATE sales SET cost_paise = ? WHERE product_id = ? AND cost_paise IS NULL', cost, id);
+    }
+    if ('gst_rate' in b) set('gst_rate', gstRate(b.gst_rate));
     if ('low_level' in b) set('low_level', blank(b.low_level) ? 5 : round2(number(b.low_level, 'Low stock level')));
     if ('supplier_id' in b) set('supplier_id', b.supplier_id ? find('suppliers', b.supplier_id, 'Supplier').id : null);
     if ('quantity' in b) {
@@ -316,12 +336,12 @@ export function createApp({ dataDir, password = '', localOnly = true }) {
     if (req.method === 'GET' && u.pathname === '/api/export/stock.csv') {
       const s = routes['GET /api/state']();
       const name = (list, id) => list.find((x) => x.id === id)?.name ?? '';
-      return download(res, 'stock.csv', csv([['ID', 'Item', 'Code', 'Category', 'Types', 'Size', 'Unit', 'Price', 'Quantity', 'Sold', 'Supplier'],
-        ...s.products.map((p) => [p.id, p.label, p.code, name(s.categories, p.category_id), p.type_ids.map((t) => name(s.types, t)).join('; '), p.size, p.unit, p.price, p.quantity, p.sold, name(s.suppliers, p.supplier_id)])]));
+      return download(res, 'stock.csv', csv([['ID', 'Item', 'Code', 'Category', 'Types', 'Size', 'Unit', 'Cost price (without GST)', 'Sale price (without GST)', 'GST %', 'Quantity', 'Sold', 'Supplier'],
+        ...s.products.map((p) => [p.id, p.label, p.code, name(s.categories, p.category_id), p.type_ids.map((t) => name(s.types, t)).join('; '), p.size, p.unit, p.cost_price, p.price, p.gst_rate, p.quantity, p.sold, name(s.suppliers, p.supplier_id)])]));
     }
     if (req.method === 'GET' && u.pathname === '/api/export/sales.csv')
-      return download(res, 'sales.csv', csv([['Date', 'Item', 'Category', 'Quantity', 'Unit', 'Price', 'Total', 'Customer', 'Status'],
-        ...salesIn(u).map((s) => [s.created_at, s.product_name, s.category_name, s.quantity, s.unit, s.price, s.total, s.customer, s.cancelled ? 'Cancelled' : 'Sold'])]));
+      return download(res, 'sales.csv', csv([['Date', 'Item', 'Category', 'Quantity', 'Unit', 'Cost price (without GST)', 'Sale price (without GST)', 'Amount without GST', 'GST %', 'GST', 'Total with GST', 'Profit', 'Customer', 'Status'],
+        ...salesIn(u).map((s) => [s.created_at, s.product_name, s.category_name, s.quantity, s.unit, s.cost_price, s.price, s.total, s.gst_rate, s.gst, s.paid, s.profit, s.customer, s.cancelled ? 'Cancelled' : 'Sold'])]));
     if (u.pathname.startsWith('/api/')) {
       for (const r of table) {
         const m = r.method === req.method && r.re.exec(u.pathname);
